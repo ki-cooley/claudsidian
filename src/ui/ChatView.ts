@@ -12,6 +12,7 @@ import { Root } from './components/Root';
 import { installKeyboardDismiss } from './keyboard';
 import { ConfirmModal } from './modals/ConfirmModal';
 import { RenameModal } from './modals/RenameModal';
+import { log } from '../util/log';
 
 export const VIEW_TYPE_CHAT = 'claudsidian-chat';
 
@@ -112,7 +113,9 @@ export class ChatView extends ItemView {
     this.updateVisibility();
     this.applyInsets();
     this.scheduleInsets();
-    await this.restoreLastSession();
+    // Not awaited: Obsidian holds layoutReady (and every plugin's onLayoutReady) until visible views finish
+    // onOpen, and the restore is a session-list fetch plus a history load. The view renders the list meanwhile.
+    void this.restoreLastSession().catch((err: unknown) => log.debug('restoring the last session failed', { message: messageOf(err) }));
   }
 
   async onClose(): Promise<void> {

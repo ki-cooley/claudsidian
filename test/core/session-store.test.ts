@@ -42,6 +42,11 @@ function listEventCalls(id: string): string[] {
 }
 
 /** The init-cwd probes the store runs after a list refresh for bridge environments with no known directory. */
+/** Session-list fetches of either kind: a full walk ('listSessions') or a first-page poll ('listSessionsHead 1'). */
+function listCalls(): string[] {
+  return client.calls.filter((c) => c === 'listSessions' || c.startsWith('listSessionsHead'));
+}
+
 function probeCalls(): string[] {
   return client.calls.filter((c) => c.startsWith('listEvents ') && c.includes('"limit":40'));
 }
@@ -112,18 +117,18 @@ describe('SessionStore sessions list', () => {
 
   it('polls the list on the list interval while visible and parks when hidden', async () => {
     store.startListPolling();
-    expect(client.calls.filter((c) => c === 'listSessions')).toHaveLength(0);
+    expect(listCalls()).toHaveLength(0);
     await clock.tick(LIST);
-    expect(client.calls.filter((c) => c === 'listSessions')).toHaveLength(1);
+    expect(listCalls()).toHaveLength(1);
     store.visible.value = false;
     await clock.tick(LIST * 3);
-    expect(client.calls.filter((c) => c === 'listSessions')).toHaveLength(1);
+    expect(listCalls()).toHaveLength(1);
     store.visible.value = true;
     await clock.flush();
-    expect(client.calls.filter((c) => c === 'listSessions')).toHaveLength(2);
+    expect(listCalls()).toHaveLength(2);
     store.stopListPolling();
     await clock.tick(LIST * 3);
-    expect(client.calls.filter((c) => c === 'listSessions')).toHaveLength(2);
+    expect(listCalls()).toHaveLength(2);
   });
 
   it('rename updates the title optimistically and archive marks the session archived', async () => {
@@ -418,7 +423,7 @@ describe('SessionStore open and poll', () => {
     expect(store.transcript('cse_a').value.items).toHaveLength(items.length);
     // the cursor moves with each applied row
     const next = client.push('cse_a', assistantText('three'));
-    await clock.tick(IDLE);
+    await clock.tick(IDLE * 2); // the empty poll before stretched the idle interval (quiet backoff)
     expect(store.transcript('cse_a').value.items.filter((i) => i.kind === 'assistant_text')).toHaveLength(3);
     await clock.tick(ACTIVE);
     expect(listEventCalls('cse_a').at(-1)).toBe(`listEvents cse_a {"afterId":"${next.payload.uuid}","limit":500}`);
@@ -433,7 +438,7 @@ describe('SessionStore open and poll', () => {
     await store.open('cse_b');
     await clock.tick(IDLE); // the whole history comes back although nothing is new
     client.push('cse_b', assistantText('two'));
-    await clock.tick(IDLE);
+    await clock.tick(IDLE * 2); // nothing new last time, so the idle interval doubled
     expect(listEventCalls('cse_b').at(-1)).toMatch(/^listEvents cse_b \{"afterId":"[^"]+","limit":500\}$/);
     expect(store.transcript('cse_b').value.items.filter((i) => i.kind === 'assistant_text')).toHaveLength(2);
   });
@@ -1059,5 +1064,122 @@ describe('SessionStore pending user messages and banners', () => {
     store.banner.value = { kind: 'info', text: 'hello' };
     store.dismissBanner();
     expect(store.banner.value).toBeNull();
+  });
+});
+
+describe('SessionStore background cost (perf fixes, 2026-11-29)', () => {
+  it('the list poll reads only the first page and keeps the rest from the last full walk; other refreshes and every 10 minutes walk all', async () => {
+    client.pageSize = 2;
+    client.sessions = [
+      wireSession({ id: 'cse_1', last_event_at: '2026-10-10T15:00:00Z' }),
+      wireSession({ id: 'cse_2', last_event_at: '2026-10-10T14:00:00Z' }),
+      wireSession({ id: 'cse_3', last_event_at: '2026-10-10T13:00:00Z' }),
+      wireSession({ id: 'cse_4', last_event_at: '2026-10-10T12:00:00Z' }),
+    ];
+    await store.refreshSessions(); // first load: full walk
+    expect(listCalls()).toEqual(['listSessions']);
+    client.sessions[0]!.title = 'Renamed on page one';
+    await store.refreshSessions({ poll: true });
+    expect(listCalls().at(-1)).toBe('listSessionsHead 1');
+    expect(store.session('cse_1')!.title).toBe('Renamed on page one');
+    expect(store.sessions.value.map((s) => s.id).sort()).toEqual(['cse_1', 'cse_2', 'cse_3', 'cse_4']); // tail kept
+    await store.refreshSessions(); // any refresh that is not the list poll (create, archive, startup) walks all
+    expect(listCalls().at(-1)).toBe('listSessions');
+    await store.refreshSessions({ poll: true });
+    expect(listCalls().at(-1)).toBe('listSessionsHead 1');
+    await clock.tick(10 * 60_000);
+    await store.refreshSessions({ poll: true }); // ten minutes on, even the poll walks every page
+    expect(listCalls().at(-1)).toBe('listSessions');
+  });
+
+  it('the list poll keeps walking every page when the server pages oldest first (new sessions would hide past page one)', async () => {
+    const make = (newestFirst: boolean) =>
+      Array.from({ length: 150 }, (_, i) => {
+        const n = newestFirst ? 150 - i : i + 1;
+        return wireSession({ id: `cse_${n}`, created_at: new Date(Date.UTC(2026, 9, 1) + n * 60_000).toISOString() });
+      });
+    client.sessions = make(false);
+    await store.refreshSessions();
+    await store.refreshSessions({ poll: true });
+    expect(listCalls()).toEqual(['listSessions', 'listSessions']);
+
+    client.sessions = make(true);
+    await store.refreshSessions();
+    await store.refreshSessions({ poll: true });
+    expect(listCalls().slice(2)).toEqual(['listSessions', 'listSessionsHead 1']);
+    expect(store.sessions.value).toHaveLength(150);
+  });
+
+  it('the sessions screen mounting during the restore shares its fetch instead of queueing a second one', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    client.delay = () => gate;
+    const restore = store.refreshSessions();
+    const mount = store.refreshSessions({ resort: true, joinInFlight: true });
+    release();
+    await Promise.all([restore, mount]);
+    client.delay = undefined;
+    await clock.flush();
+    expect(listCalls()).toEqual(['listSessions']);
+    // the resort asked for mid-flight still applied: rows ordered by last activity
+    expect(store.sessions.value.map((s) => s.id)).toEqual(['cse_c', 'cse_a', 'cse_b', 'cse_d']);
+  });
+
+  it('presence pauses while the view is hidden and resumes when it shows again; a hidden open announces nothing', async () => {
+    await store.refreshSessions();
+    await store.open('cse_b');
+    expect(client.presenceLog).toHaveLength(1);
+    store.visible.value = false;
+    await clock.tick(180_000);
+    expect(client.presenceLog).toHaveLength(1);
+    store.visible.value = true;
+    await clock.flush();
+    expect(client.presenceLog).toHaveLength(2);
+    await clock.tick(60_000);
+    expect(client.presenceLog).toHaveLength(3);
+
+    const hidden = makeStore();
+    hidden.visible.value = false;
+    const before = client.presenceLog.length;
+    await hidden.refreshSessions();
+    await hidden.open('cse_a');
+    await clock.tick(120_000);
+    expect(client.presenceLog.slice(before).filter((p) => p.connected && p.id === 'cse_a')).toHaveLength(0);
+    hidden.dispose();
+  });
+
+  it('the open session idles out to 20 s between empty polls and is back to 4 s after new rows', async () => {
+    await store.refreshSessions();
+    client.pushAll('cse_b', [userText('go'), assistantText('one'), resultEvent()]);
+    await store.open('cse_b');
+    const polls = (): number => listEventCalls('cse_b').length;
+    const start = polls();
+    await clock.tick(4_000 + 8_000 + 16_000 + 20_000);
+    expect(polls() - start).toBe(4);
+    await clock.tick(19_999);
+    expect(polls() - start).toBe(4);
+    client.pushAll('cse_b', [assistantText('two'), resultEvent()]); // a whole turn landed: idle again, with news
+    await clock.tick(1);
+    expect(polls() - start).toBe(5);
+    await clock.tick(IDLE);
+    expect(polls() - start).toBe(6);
+  });
+
+  it('keeps transcripts for the three most recently opened sessions only; a dropped one reloads on reopen', async () => {
+    client.sessions = ['cse_1', 'cse_2', 'cse_3', 'cse_4'].map((id) => wireSession({ id }));
+    for (const id of ['cse_1', 'cse_2', 'cse_3', 'cse_4']) client.pushAll(id, [userText(`hi ${id}`), assistantText(id), resultEvent()]);
+    await store.refreshSessions();
+    for (const id of ['cse_1', 'cse_2', 'cse_3', 'cse_4']) await store.open(id);
+    const transcripts = (store as unknown as { transcripts: Map<string, unknown> }).transcripts;
+    expect(storedRows('cse_1')).toHaveLength(0);
+    expect(transcripts.has('cse_1')).toBe(false);
+    expect(storedRows('cse_2').length).toBeGreaterThan(0);
+    expect(storedRows('cse_4').length).toBeGreaterThan(0);
+    const historyLoads = (): number => listEventCalls('cse_1').filter((c) => c.includes('"sortOrder":"desc"')).length;
+    expect(historyLoads()).toBe(1);
+    await store.open('cse_1');
+    expect(historyLoads()).toBe(2);
+    expect(store.transcript('cse_1').value.items.some((i) => i.kind === 'assistant_text')).toBe(true);
+    expect(transcripts.has('cse_2')).toBe(false); // now the oldest of four
   });
 });

@@ -78,7 +78,8 @@ export function SessionsScreen(p: SessionsScreenProps): JSX.Element {
   }, []);
 
   useEffect(() => {
-    void store.refreshSessions({ resort: true });
+    // joinInFlight: at startup the last-session restore is usually listing already; share its fetch.
+    void store.refreshSessions({ resort: true, joinInFlight: true });
     store.startListPolling();
     return () => store.stopListPolling();
   }, [store]);

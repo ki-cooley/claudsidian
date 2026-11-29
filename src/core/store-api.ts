@@ -49,6 +49,16 @@ export interface RefreshOptions {
    * screen passes it on mount and on a manual refresh.
    */
   resort?: boolean;
+  /**
+   * When a refresh is already in flight, resolve with it instead of queueing another fetch (the sessions screen
+   * mounting while the last-session restore is listing). A resort asked for this way is applied to its result.
+   */
+  joinInFlight?: boolean;
+  /**
+   * The list poller's own refresh: it may read only the first page and carry the rest over from the last full
+   * walk. Every other refresh (startup, a mutation, mount, manual refresh) walks the whole list.
+   */
+  poll?: boolean;
 }
 
 export type StoreEvent = 'turn_end' | 'needs_input' | 'error';

@@ -91,6 +91,34 @@ describe('Plugin.syncHandoff', () => {
     expect(ipad.plugin.settings.authHandoff).not.toBeNull();
   });
 
+  it('two signed-out devices do not rewrite each other through Sync; load takes the slot over', async () => {
+    (Platform as { isMobile: boolean }).isMobile = true;
+    const phone = device(true);
+    const ipad = device(true);
+    const fromPhone = (await load(phone, true, { version: 2 })) as { handoffRequest: { device: string } };
+    const phoneId = fromPhone.handoffRequest.device;
+
+    // The phone's request syncs to the running iPad: it must not answer with its own (that write would sync back).
+    await ipad.plugin.saveData(fromPhone);
+    await ipad.plugin.onExternalSettingsChange();
+    expect(((await ipad.plugin.loadData()) as { handoffRequest: { device: string } }).handoffRequest.device).toBe(phoneId);
+    expect(ipad.plugin.settings.handoffRequest?.device).toBe(phoneId);
+
+    // A stale request from the other device is replaced even on a synced change.
+    const stale = { ...fromPhone, handoffRequest: { ...fromPhone.handoffRequest, at: Date.now() - HANDOFF_TTL_MS - 1 } };
+    await ipad.plugin.saveData(stale);
+    await ipad.plugin.onExternalSettingsChange();
+    const ipadId = ipad.plugin.settings.handoffRequest?.device;
+    expect(ipadId).toBeTruthy();
+    expect(ipadId).not.toBe(phoneId);
+
+    // Opening Obsidian on the phone again (plugin load) takes the slot back.
+    const reloaded = (await load(phone, true, { version: 2, handoffRequest: ipad.plugin.settings.handoffRequest })) as {
+      handoffRequest: { device: string };
+    };
+    expect(reloaded.handoffRequest.device).toBe(phoneId);
+  });
+
   it('an expired box is dropped unopened', async () => {
     const phone = device(true);
     await load(phone, true, { version: 2 });

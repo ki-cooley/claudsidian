@@ -203,4 +203,62 @@ describe('Poller', () => {
     await clock.tick(1000);
     expect(runs).toEqual([1000]);
   });
+
+  it('stretches the idle interval while runs find nothing (maxQuietMs) and snaps back on news, a kick, or active', async () => {
+    const clock = createFakeClock();
+    const runs: number[] = [];
+    let news = false;
+    const poller = new Poller({
+      run: async () => {
+        runs.push(clock.now());
+        return news;
+      },
+      intervalMs: (mode) => (mode === 'active' ? 700 : 4000),
+      timers: clock.timers,
+      maxQuietMs: 20_000,
+    });
+    poller.setMode('idle');
+    poller.start();
+    await clock.tick(4000);
+    await clock.tick(8000);
+    await clock.tick(16000);
+    await clock.tick(20000); // 32000 capped at 20000
+    await clock.tick(20000);
+    expect(runs).toEqual([4000, 12000, 28000, 48000, 68000]);
+    news = true;
+    await clock.tick(20000); // this run finds something
+    await clock.tick(4000); // back to 1x
+    expect(runs.slice(-2)).toEqual([88000, 92000]);
+    news = false;
+    await clock.tick(4000);
+    await clock.tick(8000);
+    // factor is 4 now (next run 16000 out); a kick runs at once and resets it, so after the kicked run (empty
+    // again) the next one is 2x, not 8x
+    poller.kick();
+    await clock.flush();
+    const kickedAt = clock.now();
+    await clock.tick(8000);
+    expect(runs.slice(-2)).toEqual([kickedAt, kickedAt + 8000]);
+    poller.setMode('active'); // a working turn never stretches
+    await clock.tick(700);
+    await clock.tick(700);
+    await clock.tick(700);
+    expect(runs.slice(-3)).toEqual([kickedAt + 8700, kickedAt + 9400, kickedAt + 10100]);
+  });
+
+  it('keeps the plain idle interval without maxQuietMs, even when runs report nothing new', async () => {
+    const clock = createFakeClock();
+    const runs: number[] = [];
+    const poller = new Poller({
+      run: async () => {
+        runs.push(clock.now());
+        return false;
+      },
+      intervalMs: () => 4000,
+      timers: clock.timers,
+    });
+    poller.start();
+    await clock.tick(12000);
+    expect(runs).toEqual([4000, 8000, 12000]);
+  });
 });

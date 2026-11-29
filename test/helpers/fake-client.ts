@@ -84,9 +84,18 @@ export class FakeClient implements CcrApi {
     }
   }
 
+  /** Page size for listSessionsHead (the real endpoint pages at 100). */
+  pageSize = 100;
+
   async listSessions(): Promise<WireSession[]> {
     await this.record('listSessions');
     return this.sessions.map((s) => ({ ...s }));
+  }
+
+  async listSessionsHead(maxPages: number): Promise<{ sessions: WireSession[]; complete: boolean }> {
+    await this.record(`listSessionsHead ${maxPages}`);
+    const n = Math.max(1, maxPages) * this.pageSize;
+    return { sessions: this.sessions.slice(0, n).map((s) => ({ ...s })), complete: this.sessions.length <= n };
   }
 
   async getSession(id: string): Promise<WireSession> {

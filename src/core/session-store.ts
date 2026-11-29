@@ -71,6 +71,16 @@ const AFTER_ID_MAX_PAGES = 20;
 /** What a stored image block carries instead of its base64 body (the rebuild only counts images). */
 const IMAGE_DATA_PLACEHOLDER = '<image omitted>';
 const PRESENCE_INTERVAL_MS = 60_000;
+/** Cap for the open session's idle poll while polls keep coming back empty (4 s, 8 s, 16 s, 20 s). */
+const IDLE_QUIET_MAX_MS = 20_000;
+/** Session-list pages a background poll reads; the rest of the list is carried over from the last full walk. */
+const LIST_HEAD_PAGES = 1;
+/** Sessions per list page (CcrClient asks for limit=100). */
+const LIST_PAGE_SIZE = 100;
+/** A list refresh walks every page at most this often (and on mount, manual refresh, or an empty list). */
+const FULL_LIST_INTERVAL_MS = 10 * 60_000;
+/** Opened sessions whose transcript and rows stay in memory (the open one included); older ones reload on reopen. */
+const MAX_CACHED_TRANSCRIPTS = 3;
 /** consecutive 401s from polling before the auth banner shows (one is a refresh race, not a sign-out) */
 const AUTH_FAILURES_FOR_BANNER = 2;
 /** Bridge environments with no known directory probed per list refresh (one listEvents call each). */
@@ -177,6 +187,13 @@ function compactRows(stored: WireEventRow[], fresh: WireEventRow[]): WireEventRo
   return all.filter((r) => r.payload?.type !== 'stream_event' || seqOf(r) >= (cutoff.get(scopeOf(r)) ?? -1));
 }
 
+/** True when no session past the first page was created after the newest one on it (or there is one page). */
+function newestFirst(wire: WireSession[]): boolean {
+  if (wire.length <= LIST_PAGE_SIZE) return true;
+  const newest = (rows: WireSession[]): number => rows.reduce((m, s) => Math.max(m, Date.parse(s.created_at ?? '') || 0), 0);
+  return newest(wire.slice(0, LIST_PAGE_SIZE)) >= newest(wire.slice(LIST_PAGE_SIZE));
+}
+
 function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -266,6 +283,17 @@ export class SessionStore implements SessionStoreApi {
   private readonly envVersion = signal(0);
   private readonly transcripts = new Map<string, Signal<TranscriptState>>();
   private readonly tracks = new Map<string, SessionTrack>();
+  /** opened session ids, most recent first, for transcript eviction */
+  private readonly recentlyOpened: string[] = [];
+  /** the wire list as of the last refresh: a head-only poll keeps the sessions past its pages from here */
+  private lastWire: WireSession[] = [];
+  /** when the last refresh that saw the whole list finished (-Infinity before any) */
+  private lastFullListAt = -Infinity;
+  /**
+   * The last full walk showed the newest sessions on the first page. Only then may a poll read the first page
+   * alone: if the server paged oldest first, a head-only poll would miss new sessions until the next full walk.
+   */
+  private headHoldsNewest = false;
   /** session id -> init cwd, oldest first (seeded from settings.sessionCwds, bounded to MAX_SESSION_CWDS) */
   private readonly cwdCache = new Map<string, string>();
   /** environment id -> directory (seeded from settings.environmentDirs) */
@@ -275,6 +303,8 @@ export class SessionStore implements SessionStoreApi {
   private persistQueued = false;
   /** a resort was asked for; consumed by the next doRefresh to run */
   private pendingResort = false;
+  /** a refresh other than a list poll was asked for; the next doRefresh walks every page */
+  private pendingFull = false;
   private readonly listeners = new Map<StoreEvent, Set<Listener>>();
   private readonly unsubscribeVisible: () => void;
   private sessionPoller: Poller | null = null;
@@ -490,6 +520,8 @@ export class SessionStore implements SessionStoreApi {
    */
   refreshSessions(opts: RefreshOptions = {}): Promise<void> {
     if (opts.resort) this.pendingResort = true;
+    if (!opts.poll) this.pendingFull = true;
+    if (this.refreshing && opts.joinInFlight) return this.refreshing;
     if (this.refreshing) {
       if (!this.refreshQueued) {
         this.refreshQueued = this.refreshing.then(() => {
@@ -506,13 +538,40 @@ export class SessionStore implements SessionStoreApi {
   }
 
   private async doRefresh(): Promise<void> {
-    const resort = this.pendingResort;
-    this.pendingResort = false;
     const previous = this.sessions.value;
     // The spinner is for the first load only; a background poll must not flicker the toolbar.
     if (previous.length === 0) this.sessionsLoading.value = true;
+    const startedAt = this.timers.now();
+    // A list poll reads the first page only, so it costs one request however many sessions exist; every other
+    // refresh (startup, a create or archive, mount, manual refresh), an empty list, or one FULL_LIST_INTERVAL_MS
+    // after the last full walk reads them all.
+    const full =
+      this.pendingFull ||
+      !this.headHoldsNewest ||
+      previous.length === 0 ||
+      this.lastWire.length === 0 ||
+      startedAt - this.lastFullListAt >= FULL_LIST_INTERVAL_MS;
+    this.pendingFull = false;
     try {
-      const wire = await this.deps.client.listSessions();
+      let wire: WireSession[];
+      if (full) {
+        wire = await this.deps.client.listSessions();
+        this.lastFullListAt = startedAt;
+        this.headHoldsNewest = newestFirst(wire);
+      } else {
+        const head = await this.deps.client.listSessionsHead(LIST_HEAD_PAGES);
+        if (head.complete) {
+          wire = head.sessions;
+          this.lastFullListAt = startedAt;
+        } else {
+          const onHead = new Set(head.sessions.map((s) => s.id));
+          wire = head.sessions.concat(this.lastWire.filter((s) => !onHead.has(s.id)));
+        }
+      }
+      this.lastWire = wire;
+      // Read after the fetch, so a resort asked for while it was in flight (joinInFlight) applies to this result.
+      const resort = this.pendingResort;
+      this.pendingResort = false;
       const list = this.mergeList(this.sessions.value, wire, resort);
       if (list !== this.sessions.value) this.sessions.value = list;
       if (Date.now() - this.envFetchedAt > 60_000) {
@@ -561,7 +620,7 @@ export class SessionStore implements SessionStoreApi {
     if (!this.listPoller) {
       this.listPoller = new Poller({
         run: async () => {
-          await this.refreshSessions();
+          await this.refreshSessions({ poll: true });
           const error = this.sessionsError.value;
           if (error) throw new Error(error);
         },
@@ -587,6 +646,7 @@ export class SessionStore implements SessionStoreApi {
     const previous = this.selectedId.value;
     if (previous && previous !== sessionId) this.stopSession(previous);
     this.selectedId.value = sessionId;
+    this.rememberOpened(sessionId);
     if (!this.trackFor(sessionId).historyLoaded) {
       try {
         await this.loadHistory(sessionId);
@@ -598,8 +658,32 @@ export class SessionStore implements SessionStoreApi {
     }
     if (this.selectedId.value !== sessionId) return;
     this.startSessionPoller(sessionId);
-    this.startPresence(sessionId);
+    // Presence says someone is watching; a hidden view (startup restore behind a collapsed sidebar) is not.
+    if (this.visible.value) this.startPresence(sessionId);
     this.markReadIfVisible(sessionId);
+  }
+
+  /**
+   * Move a session to the front of the recently opened list and drop the transcripts of sessions beyond
+   * MAX_CACHED_TRANSCRIPTS, so a day of switching does not keep every opened history in memory. A dropped
+   * session reloads its recent history when it is opened again.
+   */
+  private rememberOpened(sessionId: string): void {
+    const i = this.recentlyOpened.indexOf(sessionId);
+    if (i >= 0) this.recentlyOpened.splice(i, 1);
+    this.recentlyOpened.unshift(sessionId);
+    while (this.recentlyOpened.length > MAX_CACHED_TRANSCRIPTS) {
+      const id = this.recentlyOpened.pop()!;
+      if (id === this.selectedId.value || id === this.polledId) continue;
+      const track = this.tracks.get(id);
+      if (track?.loadingOlder) {
+        this.recentlyOpened.push(id); // busy; try again on the next open
+        break;
+      }
+      if (track && track.markTimer !== undefined) this.timers.clearTimeout(track.markTimer);
+      this.tracks.delete(id);
+      this.transcripts.delete(id);
+    }
   }
 
   /** Newest HISTORY_LIMIT rows, applied in ascending order. */
@@ -668,15 +752,16 @@ export class SessionStore implements SessionStoreApi {
     return true;
   }
 
-  private async pollSession(sessionId: string): Promise<void> {
+  /** Resolves false when the poll brought nothing new, which lets the idle interval stretch (Poller maxQuietMs). */
+  private async pollSession(sessionId: string): Promise<boolean> {
     const sig = this.transcriptSignal(sessionId);
     const track = this.trackFor(sessionId);
     if (!track.historyLoaded) {
       await this.loadHistory(sessionId);
-      if (this.polledId !== sessionId) return;
+      if (this.polledId !== sessionId) return true;
       this.markReadIfVisible(sessionId);
       this.sessionPoller?.setMode(this.modeFor(sessionId));
-      return;
+      return true;
     }
     const lastSeq = sig.value.lastSeq;
     let rows: WireEventRow[];
@@ -693,7 +778,7 @@ export class SessionStore implements SessionStoreApi {
     } else {
       rows = await this.pollAfterId(sessionId, track);
     }
-    if (this.polledId !== sessionId) return; // closed while the request was in flight
+    if (this.polledId !== sessionId) return true; // closed while the request was in flight
     const { fresh } = this.applyRows(sessionId, rows);
     this.handleSuccess(sessionId);
     if (fresh.length > 0) {
@@ -703,6 +788,7 @@ export class SessionStore implements SessionStoreApi {
     }
     this.announceNeedsInput(sessionId);
     this.sessionPoller?.setMode(this.modeFor(sessionId));
+    return fresh.length > 0;
   }
 
   /**
@@ -781,6 +867,7 @@ export class SessionStore implements SessionStoreApi {
       intervalMs: (mode) => this.intervalFor(mode),
       onError: (err) => this.handlePollError(sessionId, err),
       timers: this.timers,
+      maxQuietMs: Math.max(IDLE_QUIET_MAX_MS, this.deps.settings().polling.idleMs),
     });
     this.sessionPoller = poller;
     poller.setMode(this.modeFor(sessionId));
@@ -931,10 +1018,13 @@ export class SessionStore implements SessionStoreApi {
     if (!visible) {
       this.sessionPoller?.setMode('background');
       this.listPoller?.setMode('background');
+      // The heartbeat pauses with the pollers; the server's presence lapses on its own while the view is hidden.
+      this.stopPresence();
       return;
     }
     const id = this.polledId;
     if (id && this.sessionPoller) {
+      if (this.presenceHandle === undefined) this.startPresence(id);
       // Rows applied while hidden (a send kicks a background poll) were never marked read.
       this.markReadIfVisible(id);
       this.sessionPoller.setMode(this.modeFor(id));

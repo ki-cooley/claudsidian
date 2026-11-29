@@ -13,6 +13,11 @@ export interface ListEventsOptions {
 export interface CcrApi {
   /** All sessions (active and archived), following pagination. */
   listSessions(): Promise<WireSession[]>;
+  /**
+   * The first `maxPages` pages only (100 sessions each); `complete` is false when more pages exist. The list poll
+   * uses it so a poll costs one request however many sessions the account has accumulated.
+   */
+  listSessionsHead(maxPages: number): Promise<{ sessions: WireSession[]; complete: boolean }>;
   getSession(id: string): Promise<WireSession>;
   renameSession(id: string, title: string): Promise<void>;
   archiveSession(id: string): Promise<void>;

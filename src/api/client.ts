@@ -99,18 +99,27 @@ export class CcrClient implements CcrApi {
   // -------------------------------------------------------------------------
 
   async listSessions(): Promise<WireSession[]> {
+    return (await this.walkSessions(Infinity)).sessions;
+  }
+
+  async listSessionsHead(maxPages: number): Promise<{ sessions: WireSession[]; complete: boolean }> {
+    return this.walkSessions(Math.max(1, maxPages));
+  }
+
+  /** Follow next_cursor for at most `maxPages` pages; `complete` is false when a cursor was left unfollowed. */
+  private async walkSessions(maxPages: number): Promise<{ sessions: WireSession[]; complete: boolean }> {
     const out: WireSession[] = [];
     const seen = new Set<string>();
     let cursor: string | undefined;
-    for (;;) {
+    for (let pages = 1; ; pages++) {
       const page = await this.listSessionsPage(cursor);
       if (Array.isArray(page.data)) out.push(...page.data);
       const next = page.next_cursor ?? undefined;
-      if (!next || seen.has(next)) break;
+      if (!next || seen.has(next)) return { sessions: out, complete: true };
+      if (pages >= maxPages) return { sessions: out, complete: false };
       seen.add(next);
       cursor = next;
     }
-    return out;
   }
 
   async getSession(id: string): Promise<WireSession> {

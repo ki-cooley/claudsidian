@@ -7,7 +7,7 @@ import { ContextCapture } from '../../src/obsidian/context-capture';
 import type ClaudsidianPlugin from '../../src/main';
 import { DEFAULT_SETTINGS } from '../../src/settings';
 import { ChatView } from '../../src/ui/ChatView';
-import { FakeAuth, FakeStore } from '../ui/shell-fakes';
+import { FakeAuth, FakeStore, SIGNED_IN } from '../ui/shell-fakes';
 
 function setup() {
   const app = new App();
@@ -84,6 +84,26 @@ describe('ChatView visibility', () => {
     window.dispatchEvent(new Event('blur'));
     expect(store.visible.value).toBe(true);
     add.mockRestore();
+    await view.onClose();
+    view.unload();
+  });
+});
+
+describe('ChatView startup', () => {
+  it('onOpen resolves without waiting for the last-session restore (it would hold layoutReady)', async () => {
+    const { view, store, plugin } = setup();
+    plugin.settings.lastSessionId = 'cse_last';
+    (plugin as unknown as { auth: FakeAuth }).auth = new FakeAuth(SIGNED_IN);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const refresh = vi.spyOn(store, 'refreshSessions').mockImplementation(() => gate);
+    let opened = false;
+    void view.onOpen().then(() => (opened = true));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(refresh).toHaveBeenCalled();
+    expect(opened).toBe(true);
+    release();
     await view.onClose();
     view.unload();
   });

@@ -152,7 +152,7 @@ describe('SessionsScreen', () => {
   it('refreshes with a full re-sort and starts list polling on mount, stops on unmount', () => {
     const { store } = setup();
     expect(store.names()).toEqual(['refreshSessions', 'startListPolling']);
-    expect(store.calls[0]?.args[0]).toEqual({ resort: true });
+    expect(store.calls[0]?.args[0]).toEqual({ resort: true, joinInFlight: true });
     mounted?.unmount();
     mounted = null;
     expect(store.names()).toContain('stopListPolling');

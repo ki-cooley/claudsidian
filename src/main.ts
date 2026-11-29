@@ -164,24 +164,33 @@ export default class ClaudsidianPlugin extends Plugin {
   /** data.json changed outside this app (Obsidian Sync from the iPad or phone, a file write): take it in. */
   async onExternalSettingsChange(): Promise<void> {
     const secretId = this.settings.authSecretId;
-    await this.loadSettings();
+    await this.loadSettings('external');
     if (this.settings.authSecretId !== secretId) this.auth.reload();
     setDebugLogging(this.settings.debugLog);
     this.settingsChanged.value += 1;
   }
 
-  async loadSettings(): Promise<void> {
+  /**
+   * `origin` is 'load' at plugin load and 'external' when Obsidian Sync (or a file write) changed data.json under
+   * a running plugin; syncHandoff uses it so two signed-out devices never rewrite each other's request in a loop.
+   */
+  async loadSettings(origin: 'load' | 'external' = 'load'): Promise<void> {
     this.settings = migrateSettings(await this.loadData());
     await this.moveAuthToSecret();
-    await this.syncHandoff();
+    await this.syncHandoff(origin);
   }
 
   /**
    * Mac-to-phone sign-in, phone side (src/obsidian/handoff.ts). A signed-out phone or iPad publishes its public
    * key; when the Mac's sealed sign-in for it arrives, it opens it into SecretStorage and clears both. Signed-in
    * devices withdraw their own request. Desktop only drops an expired box.
+   *
+   * Two signed-out phones share one handoffRequest slot. A device takes the slot over only at load (Ki just opened
+   * it, so it is the one he means to sign in), or when the slot is empty, stale, or already its own. On a synced
+   * change it never overwrites another device's fresh request: each write would sync to the other device, which
+   * would write back, and the two would ping-pong through Sync for as long as both stayed open.
    */
-  private async syncHandoff(): Promise<void> {
+  private async syncHandoff(origin: 'load' | 'external' = 'load'): Promise<void> {
     const s = this.settings;
     let dirty = false;
     if (s.authHandoff && Date.now() - s.authHandoff.at > HANDOFF_TTL_MS) {
@@ -212,8 +221,12 @@ export default class ClaudsidianPlugin extends Plugin {
         s.authHandoff = null;
         dirty = true;
       } else if (!mine || s.handoffRequest?.device !== mine) {
-        s.handoffRequest = ensureHandoffRequest(secrets);
-        dirty = true;
+        const other = s.handoffRequest;
+        const otherIsFresh = !!other && other.device !== mine && Date.now() - other.at <= HANDOFF_TTL_MS;
+        if (origin === 'load' || !otherIsFresh) {
+          s.handoffRequest = ensureHandoffRequest(secrets);
+          dirty = true;
+        }
       }
     }
     if (dirty) await this.saveData(s);

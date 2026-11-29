@@ -66,6 +66,27 @@ describe('CcrClient', () => {
     expect(t.calls.length).toBe(2);
   });
 
+  it('listSessionsHead stops after maxPages and says whether the list was complete', async () => {
+    const t = createMemoryTransport([
+      {
+        method: 'GET',
+        path: /\/v1\/code\/sessions/,
+        reply: (req) =>
+          req.url.includes('cursor=c3')
+            ? jsonResponse(200, { data: [{ id: 'c' }], next_cursor: null })
+            : req.url.includes('cursor=c2')
+              ? jsonResponse(200, { data: [{ id: 'b' }], next_cursor: 'c3' })
+              : jsonResponse(200, { data: [{ id: 'a' }], next_cursor: 'c2' }),
+      },
+    ]);
+    const head = await client(t).listSessionsHead(1);
+    expect(head).toEqual({ sessions: [{ id: 'a' }], complete: false });
+    expect(t.calls.length).toBe(1);
+    const all = await client(t).listSessionsHead(5);
+    expect(all.sessions.map((s) => s.id)).toEqual(['a', 'b', 'c']);
+    expect(all.complete).toBe(true);
+  });
+
   it('wraps outgoing events in payload and adds a uuid', async () => {
     const t = createMemoryTransport([{ method: 'POST', path: /\/events$/, reply: () => jsonResponse(200, {}) }]);
     await client(t).sendEvents('cse_1', [
